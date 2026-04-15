@@ -124,14 +124,15 @@ class OpenAICompatClient:
         self.chat = Chat(self)
 
     async def connect(self) -> Dict[str, Any]:
-        if not self.api_key:
-            raise ValueError("api_key es requerido")
-
         import httpx
+
+        headers = {}
+        if self.api_key and self.api_key != "not-needed":
+            headers["Authorization"] = f"Bearer {self.api_key}"
 
         self._http_client = httpx.AsyncClient(
             base_url=self.base_url,
-            headers={"Authorization": f"Bearer {self.api_key}"},
+            headers=headers,
             timeout=self.timeout,
         )
         return {"status": "connected"}

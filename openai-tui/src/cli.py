@@ -3,8 +3,17 @@ import sys
 import asyncio
 import os
 import readline
-from typing import List, Dict
+from typing import List, Dict, Optional
 from rich.console import Console
+
+_PROJECT_ROOT = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
+from src.llm.models import OpenAICompatClient
+from src.mcp.client import MCPStdioClient, MCPTool
 
 history_file = os.path.expanduser("~/.openai-cli-history")
 try:
@@ -13,10 +22,104 @@ except FileNotFoundError:
     pass
 readline.parse_and_bind("tab: complete")
 
-from .services.commands import get_command_handler, handle_help
-from .services.storage import Storage
-from .services.llm import OpenAIClient, MockOpenAIClient
-from .services.mcp import connect_to_mcp_server, get_all_tools, execute_tool
+from openai_tui.src.services.commands import get_command_handler
+from openai_tui.src.services.storage import Storage
+
+
+class MCPClientManager:
+    def __init__(self):
+        self._clients: Dict[str, MCPStdioClient] = {}
+
+    async def connect(self, name: str, command: str, args: List[str]) -> MCPStdioClient:
+        client = MCPStdioClient(command, args)
+        await client.connect()
+        self._clients[name] = client
+        return client
+
+    def disconnect(self, name: str) -> None:
+        if name in self._clients:
+            del self._clients[name]
+
+    async def list_tools(self) -> List[Dict]:
+        all_tools = []
+        for name, client in self._clients.items():
+            try:
+                tools = await client.list_tools()
+                for tool in tools:
+                    all_tools.append(
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": tool.name,
+                                "description": tool.description,
+                                "parameters": tool.input_schema,
+                            },
+                        }
+                    )
+            except Exception:
+                pass
+        return all_tools
+
+    async def call_tool(self, name: str, arguments: Dict) -> str:
+        for client_name, client in self._clients.items():
+            try:
+                result = await client.call_tool(name, arguments)
+                content = result.get("content", [])
+                if isinstance(content, list):
+                    return "\n".join(
+                        c.get("text", "") for c in content if c.get("text")
+                    )
+                return str(content)
+            except Exception:
+                continue
+        raise Exception(f"Tool '{name}' not found")
+
+
+class LLMClient:
+    def __init__(
+        self, api_key: str, base_url: str, model: str, system_prompt: str = ""
+    ):
+        self._client = OpenAICompatClient(api_key=api_key, base_url=base_url)
+        self._model = model
+        self._system_prompt = system_prompt
+        self._messages: List[Dict] = []
+
+    async def initialize(self):
+        await self._client.connect()
+
+    def add_message(self, role: str, content: str) -> None:
+        self._messages.append({"role": role, "content": content})
+
+    def add_tool_result(self, tool_call_id: str, content: str) -> None:
+        self._messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": tool_call_id,
+                "content": content,
+            }
+        )
+
+    def clear_messages(self) -> None:
+        self._messages.clear()
+
+    @property
+    def messages(self) -> List[Dict]:
+        msgs = self._messages.copy()
+        if self._system_prompt:
+            msgs.insert(0, {"role": "system", "content": self._system_prompt})
+        return msgs
+
+    async def chat(self, tools: Optional[List[Dict]] = None) -> Dict:
+        msgs = self.messages
+        completion = await self._client.chat.completions.create(
+            model=self._model,
+            messages=msgs,
+            tools=tools,
+        )
+        return completion.model_dump()
+
+    async def chat_stream(self, tools: Optional[List[Dict]] = None):
+        pass
 
 
 class CLI:
@@ -24,31 +127,26 @@ class CLI:
         self.console = Console()
         self.storage = Storage()
         self.config = {}
-        self.llm = None
+        self.llm: Optional[LLMClient] = None
         self.current_chat_name = "default"
-        self.mcp_clients = {}
+        self.mcp = MCPClientManager()
         self.running = True
-        self.system_prompt = ""
 
     async def initialize(self) -> None:
-        import asyncio
-
         self.config = await self.storage.load_config()
 
         base_url = self.config.get("base_url", "https://api.openai.com/v1")
         model = self.config.get("model", "gpt-4")
         api_key = self.config.get("api_key", "")
-        self.system_prompt = self.config.get("system_prompt", "")
+        system_prompt = self.config.get("system_prompt", "")
 
-        if base_url != "https://api.openai.com/v1" or api_key:
-            self.llm = OpenAIClient(
-                api_key=api_key or "not-needed",
-                base_url=base_url,
-                model=model,
-                system_prompt=self.system_prompt,
-            )
-        else:
-            self.llm = MockOpenAIClient()
+        self.llm = LLMClient(
+            api_key=api_key or "not-needed",
+            base_url=base_url,
+            model=model,
+            system_prompt=system_prompt,
+        )
+        await self.llm.initialize()
 
         for server in self.config.get("mcp_servers", []):
             name = server.get("name")
@@ -56,29 +154,20 @@ class CLI:
             timeout = 10
 
             try:
-                if server_type == "remote":
-                    url = server.get("url")
-                    if name and url:
-                        from .services.mcp import connect_to_mcp_server_remote
-
-                        client = await asyncio.wait_for(
-                            connect_to_mcp_server_remote(name, url), timeout=timeout
-                        )
-                        self.mcp_clients[name] = client
-                        self.console.print(
-                            f"[green]Connected to MCP server: {name}[/green]"
-                        )
-                else:
+                if server_type == "local":
                     cmd = server.get("command")
                     args = server.get("args", [])
                     if name and cmd:
-                        client = await asyncio.wait_for(
-                            connect_to_mcp_server(name, cmd, args), timeout=timeout
+                        await asyncio.wait_for(
+                            self.mcp.connect(name, cmd, args), timeout=timeout
                         )
-                        self.mcp_clients[name] = client
                         self.console.print(
                             f"[green]Connected to MCP server: {name}[/green]"
                         )
+                elif server_type == "remote":
+                    self.console.print(
+                        f"[yellow]Remote MCP not yet implemented[/yellow]"
+                    )
             except asyncio.TimeoutError:
                 self.console.print(
                     f"[yellow]Timeout connecting to {name} (took > {timeout}s)[/yellow]"
@@ -114,38 +203,6 @@ class CLI:
         self.console.print("\n[dim]Type /help for commands[/dim]")
         self.console.print("[dim]Press Ctrl+C or /quit to exit[/dim]\n")
 
-    async def _get_non_streaming_response(self, tools: List = None) -> Dict:
-        response = await self.llm.chat(self.llm.messages, tools=tools)
-        return response
-
-    async def _handle_tool_calls(self, response: Dict) -> bool:
-        """Returns True if tool calls were handled, False otherwise."""
-        choice = response.get("choices", [{}])[0]
-        message = choice.get("message", {})
-        tool_calls = message.get("tool_calls", [])
-
-        if not tool_calls:
-            return False
-
-        for tool_call in tool_calls:
-            tool_name = tool_call["function"]["name"]
-            tool_args = json.loads(tool_call["function"]["arguments"])
-            tool_call_id = tool_call["id"]
-
-            self.console.print(f"\n[dim]🔧 Calling tool: {tool_name}[/dim]")
-
-            try:
-                result = await execute_tool(tool_name, tool_args)
-                self.console.print(
-                    f"[dim]Result:[/dim] {result[:200]}{'...' if len(result) > 200 else ''}"
-                )
-                self.llm.add_tool_result(tool_call_id, result)
-            except Exception as e:
-                self.console.print(f"[red]Tool error: {e}[/red]")
-                self.llm.add_tool_result(tool_call_id, f"Error: {str(e)}")
-
-        return True
-
     async def process_input(self, user_input: str) -> None:
         user_input = user_input.strip()
         if not user_input:
@@ -178,44 +235,26 @@ class CLI:
 
         try:
             self.llm.add_message("user", user_input)
-            tools = await get_all_tools()
+            tools = await self.mcp.list_tools()
 
             if not tools:
                 self.console.print("[green]▸ Assistant:[/green] ", end="")
                 use_streaming = self.config.get("streaming", True)
 
                 if use_streaming:
-                    try:
-                        async for response in self.llm.chat_stream(self.llm.messages):
-                            if response.get("choices"):
-                                delta = response["choices"][0].get("delta", {})
-                                chunk = delta.get("content", "")
-                                if chunk:
-                                    self.console.print(chunk, end="")
-                        self.console.print()
-                    except Exception as e:
-                        self.console.print(
-                            f"\n[yellow]Stream failed, falling back...[/yellow]"
-                        )
-                        response = await self._get_non_streaming_response()
-                        content = (
-                            response.get("choices", [{}])[0]
-                            .get("message", {})
-                            .get("content", "")
-                        )
-                        self.console.print(content)
-                        if content:
-                            self.llm.add_message("assistant", content)
-                else:
-                    response = await self._get_non_streaming_response()
-                    content = (
-                        response.get("choices", [{}])[0]
-                        .get("message", {})
-                        .get("content", "")
+                    self.console.print(
+                        "[yellow](streaming not yet implemented)[/yellow]"
                     )
-                    self.console.print(content)
-                    if content:
-                        self.llm.add_message("assistant", content)
+
+                response = await self.llm.chat()
+                content = (
+                    response.get("choices", [{}])[0]
+                    .get("message", {})
+                    .get("content", "")
+                )
+                self.console.print(content)
+                if content:
+                    self.llm.add_message("assistant", content)
             else:
                 await self._chat_with_tools(tools)
 
@@ -223,79 +262,40 @@ class CLI:
             self.console.print(f"\n[red]▸ Error:[/red] {str(e)}")
 
     async def _chat_with_tools(self, tools: List) -> None:
-        """Handle chat with tool support, including multiple tool call rounds."""
         max_rounds = 10
-        use_streaming = self.config.get("streaming", True)
 
         for round_num in range(max_rounds):
-            self.console.print("[green]▸ Assistant:[/green] ", end="")
+            response = await self.llm.chat(tools=tools)
 
-            response_text = ""
-            response = None
+            choice = response.get("choices", [{}])[0]
+            message = choice.get("message", {})
 
-            if use_streaming:
-                try:
-                    async for resp in self.llm.chat_stream(
-                        self.llm.messages, tools=tools
-                    ):
-                        response = resp
-                        if resp.get("choices"):
-                            delta = resp["choices"][0].get("delta", {})
+            response_text = message.get("content", "") or ""
+            tool_calls = message.get("tool_calls", []) or []
 
-                            content_chunk = delta.get("content", "")
-                            if content_chunk:
-                                response_text += content_chunk
-                                self.console.print(content_chunk, end="")
-
-                            tool_calls = (
-                                resp["choices"][0]
-                                .get("delta", {})
-                                .get("tool_calls", [])
-                            )
-                            for tc in tool_calls:
-                                fn = tc.get("function", {})
-                                if fn.get("name"):
-                                    self.console.print(
-                                        f"\n[dim]🔧 Calling: {fn['name']}[/dim]",
-                                        end="",
-                                    )
-                    self.console.print()
-                except Exception as e:
-                    self.console.print(
-                        f"\n[yellow]Stream failed, falling back...[/yellow]"
-                    )
-                    response = await self._get_non_streaming_response(tools=tools)
-            else:
-                response = await self._get_non_streaming_response(tools=tools)
-                msg = response.get("choices", [{}])[0].get("message", {})
-                response_text = msg.get("content", "")
+            if response_text:
+                self.console.print("[green]▸ Assistant:[/green]")
                 self.console.print(response_text)
+                self.llm.add_message("assistant", response_text)
 
-            if response:
-                choice = response.get("choices", [{}])[0]
-                message = choice.get("message", {})
+            if tool_calls:
+                for tc in tool_calls:
+                    tool_name = tc["function"]["name"]
+                    tool_args = json.loads(tc["function"]["arguments"])
+                    tool_call_id = tc["id"]
 
-                if response_text:
-                    self.llm.add_message("assistant", response_text)
-
-                tool_calls = message.get("tool_calls", [])
-                if tool_calls:
-                    for tool_call in tool_calls:
-                        tool_name = tool_call["function"]["name"]
-                        tool_args = json.loads(tool_call["function"]["arguments"])
-                        tool_call_id = tool_call["id"]
-
-                        try:
-                            result = await execute_tool(tool_name, tool_args)
-                            self.console.print(
-                                f"\n[dim]✓ Result:[/dim] {result[:300]}{'...' if len(result) > 300 else ''}"
-                            )
-                            self.llm.add_tool_result(tool_call_id, result)
-                        except Exception as e:
-                            error_msg = f"Error: {str(e)}"
-                            self.console.print(f"\n[red]✗ {error_msg}[/red]")
-                            self.llm.add_tool_result(tool_call_id, error_msg)
-                    continue
+                    self.console.print(f"\n[dim]🔧 Calling: {tool_name}[/dim]")
+                    try:
+                        result = await self.mcp.call_tool(tool_name, tool_args)
+                        self.console.print(
+                            f"[dim]✓ Result:[/dim] {result[:500]}{'...' if len(result) > 500 else ''}"
+                        )
+                        self.llm.add_tool_result(tool_call_id, result)
+                    except Exception as e:
+                        error_msg = f"Error: {str(e)}"
+                        self.console.print(f"[red]✗ {error_msg}[/red]")
+                        self.llm.add_tool_result(tool_call_id, error_msg)
+                continue
 
             break
 

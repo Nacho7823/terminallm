@@ -116,9 +116,25 @@ class MCPClient:
         return request
 
 
+class StdinWrapper:
+    def __init__(self, process):
+        self._stdin = process.stdin
+
+    async def write(self, data: str) -> None:
+        self._stdin.write(data.encode())
+        self._stdin.flush()
+
+
+class StdoutReader:
+    def __init__(self, process):
+        self._stdout = process.stdout
+
+    async def read(self) -> str:
+        return self._stdout.readline().decode()
+
+
 class MCPStdioClient(MCPClient):
     def __init__(self, command: str, args: List[str] = None):
-        import asyncio
         from subprocess import Popen, PIPE
 
         self._process = Popen(
@@ -128,8 +144,4 @@ class MCPStdioClient(MCPClient):
             stderr=PIPE,
         )
 
-        async def read_stream():
-            for line in iter(self._process.stdout.readline, b""):
-                yield line
-
-        super().__init__(read_stream(), self._process.stdin)
+        super().__init__(StdoutReader(self._process), StdinWrapper(self._process))

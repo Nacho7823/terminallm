@@ -1,15 +1,6 @@
 import json
 import asyncio
-import shlex
 from typing import Dict, Callable, List, Any, Optional
-from .mcp import (
-    connect_to_mcp_server,
-    connect_to_mcp_server_remote,
-    disconnect_mcp_server,
-    list_mcp_servers,
-    get_mcp_client,
-    MCPTool,
-)
 
 
 def mask_api_key(key: str) -> str:
@@ -119,16 +110,19 @@ async def handle_config(app_ref, args: List[str]) -> str:
             await app_ref.storage.save_config(app_ref.config)
 
             if key == "api_key" and value:
-                from .llm import OpenAIClient
+                from openai_tui.src.cli import LLMClient
 
-                app_ref.llm = OpenAIClient(
+                base_url = app_ref.config.get("base_url", "https://api.openai.com/v1")
+                model = app_ref.config.get("model", "gpt-4")
+                system_prompt = app_ref.config.get("system_prompt", "")
+
+                app_ref.llm = LLMClient(
                     api_key=value,
-                    base_url=app_ref.config.get(
-                        "base_url", "https://api.openai.com/v1"
-                    ),
-                    model=app_ref.config.get("model", "gpt-4"),
+                    base_url=base_url,
+                    model=model,
+                    system_prompt=system_prompt,
                 )
-                app_ref.llm._messages = app_ref.llm._messages or []
+                await app_ref.llm.initialize()
 
             return f"[green]Updated {key}: {old_value or '(empty)'} -> {value}[/green]"
         except Exception as e:
@@ -139,13 +133,13 @@ async def handle_config(app_ref, args: List[str]) -> str:
 
 async def handle_mcp(app_ref, args: List[str]) -> str:
     if not args:
-        servers = await list_mcp_servers()
+        servers = list(app_ref.mcp._clients.keys())
         if not servers:
-            return "[yellow]No MCP servers connected.[/yellow]\n[dim]Use /mcp add local|remote ...[/dim]"
+            return "[yellow]No MCP servers connected.[/yellow]\n[dim]Use /mcp add local ...[/dim]"
 
         lines = ["[cyan]Connected MCP Servers:[/cyan]", ""]
         for name in servers:
-            client = get_mcp_client(name)
+            client = app_ref.mcp._clients.get(name)
             if client and client.server_info:
                 lines.append(
                     f"  [green]{name}[/green] ({client.server_info.name} v{client.server_info.version})"
@@ -153,17 +147,14 @@ async def handle_mcp(app_ref, args: List[str]) -> str:
             else:
                 lines.append(f"  [green]{name}[/green]")
         lines.append("")
-        lines.append("[dim]Use /mcp add local|remote ... or /mcp remove <name>[/dim]")
+        lines.append("[dim]Use /mcp add local ... or /mcp remove <name>[/dim]")
         return "\n".join(lines)
 
     if args[0] == "add":
         if len(args) < 3:
             return """[yellow]Usage:[/yellow]
   /mcp add local <name> <command> [args...]
-    Example: /mcp add local memory npx -y @modelcontextprotocol/server-memory
-  
-  /mcp add remote <name> <url>
-    Example: /mcp add remote myserver https://mcp.example.com/sse"""
+    Example: /mcp add local memory npx -y @modelcontextprotocol/server-memory"""
 
         server_type = args[1]
 
@@ -178,8 +169,7 @@ async def handle_mcp(app_ref, args: List[str]) -> str:
             server_args = args[4:] if len(args) > 4 else []
 
             try:
-                client = await connect_to_mcp_server(name, command, server_args)
-                app_ref.mcp_clients[name] = client
+                await app_ref.mcp.connect(name, command, server_args)
 
                 servers = app_ref.config.get("mcp_servers", [])
                 servers.append(
@@ -197,28 +187,8 @@ async def handle_mcp(app_ref, args: List[str]) -> str:
             except Exception as e:
                 return f"[red]Failed to connect to {name}: {e}[/red]"
 
-        elif server_type == "remote":
-            if len(args) < 4:
-                return "[yellow]Usage: /mcp add remote <name> <url>[/yellow]"
-
-            name = args[2]
-            url = args[3]
-
-            try:
-                client = await connect_to_mcp_server_remote(name, url)
-                app_ref.mcp_clients[name] = client
-
-                servers = app_ref.config.get("mcp_servers", [])
-                servers.append({"name": name, "type": "remote", "url": url})
-                app_ref.config["mcp_servers"] = servers
-                await app_ref.storage.save_config(app_ref.config)
-
-                return f"[green]Connected to MCP server: {name}[/green]"
-            except Exception as e:
-                return f"[red]Failed to connect to {name}: {e}[/red]"
-
         else:
-            return f"[red]Unknown server type: {server_type}[/red]\n[yellow]Use 'local' or 'remote'[/yellow]"
+            return f"[red]Unknown server type: {server_type}[/red]\n[yellow]Use 'local'[/yellow]"
 
     if args[0] == "remove":
         if len(args) < 2:
@@ -226,9 +196,7 @@ async def handle_mcp(app_ref, args: List[str]) -> str:
 
         name = args[1]
         try:
-            await disconnect_mcp_server(name)
-            if name in app_ref.mcp_clients:
-                del app_ref.mcp_clients[name]
+            app_ref.mcp.disconnect(name)
 
             servers = app_ref.config.get("mcp_servers", [])
             servers = [s for s in servers if s.get("name") != name]
@@ -239,33 +207,24 @@ async def handle_mcp(app_ref, args: List[str]) -> str:
         except Exception as e:
             return f"[red]Error removing {name}: {e}[/red]"
 
-    return "[yellow]Usage: /mcp [add local|remote ...|remove ...][/yellow]"
+    return "[yellow]Usage: /mcp [add local ...|remove ...][/yellow]"
 
 
 async def handle_tools(app_ref, args: List[str]) -> str:
     if not args or args[0] != "run":
-        all_tools: List[tuple] = []
-
-        for name, client in app_ref.mcp_clients.items():
-            try:
-                tools = await client.list_tools()
-                for tool in tools:
-                    all_tools.append((name, tool))
-            except Exception:
-                pass
+        all_tools = await app_ref.mcp.list_tools()
 
         if not all_tools:
             return "[yellow]No tools available.[/yellow]\n[dim]Connect MCP servers with /mcp add[/dim]"
 
         lines = ["[cyan]Available Tools:[/cyan]", ""]
-        for server_name, tool in all_tools:
-            desc = (
-                tool.description[:50] + "..."
-                if len(tool.description) > 50
-                else tool.description
-            )
-            lines.append(f"  [green]{tool.name}[/green] ({server_name})")
-            lines.append(f"    {desc}")
+        for tool in all_tools:
+            fn = tool.get("function", {})
+            name = fn.get("name", "unknown")
+            desc = fn.get("description", "")[:50]
+            lines.append(f"  [green]{name}[/green]")
+            if desc:
+                lines.append(f"    {desc}...")
         lines.append("")
         lines.append("[dim]Use /tools run <name> <args-json> to execute[/dim]")
         return "\n".join(lines)
@@ -282,21 +241,11 @@ async def handle_tools(app_ref, args: List[str]) -> str:
             except json.JSONDecodeError:
                 return "[red]Invalid JSON in arguments[/red]"
 
-        for server_name, client in app_ref.mcp_clients.items():
-            try:
-                result = await client.call_tool(tool_name, tool_args)
-                content = result.get("content", [])
-                if isinstance(content, list):
-                    text = "\n".join(
-                        c.get("text", "") for c in content if c.get("text")
-                    )
-                else:
-                    text = str(content)
-                return f"[green]Result from {tool_name}:[/green]\n{text}"
-            except Exception:
-                continue
-
-        return f"[red]Tool '{tool_name}' not found or execution failed[/red]"
+        try:
+            result = await app_ref.mcp.call_tool(tool_name, tool_args)
+            return f"[green]Result from {tool_name}:[/green]\n{result[:500]}"
+        except Exception as e:
+            return f"[red]Error: {e}[/red]"
 
     return "[yellow]Usage: /tools [run <name> args-json][/yellow]"
 
@@ -326,7 +275,7 @@ async def handle_sessions(app_ref, args: List[str]) -> str:
             return f"[red]Session '{name}' not found[/red]"
 
         messages = conv.get("messages", [])
-        app_ref.llm.load_messages(messages)
+        app_ref.llm._messages = messages
         app_ref.current_chat_name = name
 
         return f"[green]Loaded session: {name}[/green] ({len(messages)} messages)"
@@ -376,7 +325,7 @@ async def handle_model(app_ref, args: List[str]) -> str:
         app_ref.config["model"] = model
 
         if app_ref.llm:
-            app_ref.llm.model = model
+            app_ref.llm._model = model
 
         await app_ref.storage.save_config(app_ref.config)
         return f"[green]Model set to: {model}[/green]"
@@ -399,12 +348,11 @@ async def handle_system_prompt(app_ref, args: List[str]) -> str:
     if args[0] == "set":
         system_prompt = " ".join(args[1:])
         app_ref.config["system_prompt"] = system_prompt
-        app_ref.system_prompt = system_prompt
+
+        if app_ref.llm:
+            app_ref.llm._system_prompt = system_prompt
+
         await app_ref.storage.save_config(app_ref.config)
-
-        if app_ref.llm and hasattr(app_ref.llm, "system_prompt"):
-            app_ref.llm.system_prompt = system_prompt
-
         return f"[green]System prompt set[/green]"
 
     return "[yellow]Usage: /system_prompt [set <text>][/yellow]"
